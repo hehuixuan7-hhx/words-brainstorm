@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WordChain · 英文单词三类联想记忆 Demo</title>
-  <style>
+  <style>   
     :root {
       --bg: #f4f6fb;
       --card: #ffffff;
@@ -320,6 +320,12 @@
       color: var(--muted);
       line-height: 1.6;
     }
+     .chip-zh {
+      margin-left: 6px;
+      color: #475569;
+      font-size: 12px;
+      font-weight: 400;
+    }
   </style>
 </head>
 <body>
@@ -552,17 +558,55 @@
       return div;
     }
 
-       const WORKER_API_BASE = "https://late-dust-0d77.hehuixuan3.workers.dev";
+           const WORKER_API_BASE = "https://late-dust-0d77.hehuixuan3.workers.dev";
     const MEMORY_CACHE = new Map();
+    const ZH_MAP = new Map(Object.entries(typeof DICT === "object" ? DICT : {}));
     let requestSeq = 0;
 
-    function mergeZhMeanings(items = []) {
+    function setWordZh(word, zh) {
+      const w = (word || "").trim().toLowerCase();
+      if (!w || !zh) return;
+      const clean = String(zh).trim();
+      if (!clean) return;
+      ZH_MAP.set(w, clean);
+      if (typeof DICT === "object") DICT[w] = clean;
+    }
+
+    function getWordZh(word) {
+      const w = (word || "").trim().toLowerCase();
+      return ZH_MAP.get(w) || (typeof DICT === "object" && DICT[w]) || "词汇联想";
+    }
+
+    function mergeZhItems(items = []) {
       for (const item of items) {
-        const w = (item.word || "").trim().toLowerCase();
-        if (w && item.zh && !DICT[w]) {
-          DICT[w] = item.zh;
+        if (!item) continue;
+        if (typeof item === "string") {
+          setWordZh(item, "联想词");
+        } else {
+          setWordZh(item.word, item.zh || item.reason || "联想词");
         }
       }
+    }
+
+    function phoneticSkeleton(word) {
+      return (word || "")
+        .toLowerCase()
+        .replace(/[^a-z]/g, "")
+        .replace(/(.)\1+/g, "$1")
+        .replace(/^wr/, "r")
+        .replace(/^wh/, "w")
+        .replace(/[aeiouy]+/g, "a");
+    }
+
+    function ngramOverlapScore(a, b) {
+      if (a.length < 3 || b.length < 3) return 0;
+      const gramsA = new Set();
+      const gramsB = new Set();
+      for (let i = 0; i <= a.length - 3; i++) gramsA.add(a.slice(i, i + 3));
+      for (let i = 0; i <= b.length - 3; i++) gramsB.add(b.slice(i, i + 3));
+      let hit = 0;
+      for (const g of gramsA) if (gramsB.has(g)) hit++;
+      return hit / Math.max(gramsA.size, gramsB.size);
     }
 
     function setLoadingState(word) {
@@ -570,6 +614,7 @@
       document.getElementById("focusMeaning").textContent = "正在联想中...";
       document.getElementById("themeList").innerHTML = `<div class="empty">LLM 生成主题链式词中...</div>`;
       document.getElementById("synList").innerHTML = `<div class="empty">查询近义词中...</div>`;
+      document.getElementById("formList").innerHTML = `<div class="empty">多维匹配形近/同音/词根词中...</div>`;
     }
 
     async function fetchDatamuseSynonyms(word) {
@@ -577,10 +622,18 @@
         const res = await fetch(`https://api.datamuse.com/words?rel_syn=${encodeURIComponent(word)}&max=8`);
         if (!res.ok) return [];
         const list = await res.json();
-        return list.map(item => ({
-          word: item.word.toLowerCase(),
-          zh: DICT[item.word.toLowerCase()] || "近义词"
-        }));
+        return list.map(item => (item.word || "").toLowerCase()).filter(Boolean);
+      } catch {
+        return [];
+      }
+    }
+
+    async function fetchSoundsLike(word) {
+      try {
+        const res = await fetch(`https://api.datamuse.com/words?sl=${encodeURIComponent(word)}&max=14`);
+        if (!res.ok) return [];
+        const list = await res.json();
+        return list.map(item => (item.word || "").toLowerCase()).filter(Boolean);
       } catch {
         return [];
       }
@@ -601,6 +654,77 @@
       }
     }
 
+    function rankFormSimilarCandidates(target, soundCandidates, llmFormList = []) {
+      const w = target.toLowerCase();
+      const wSkel = phoneticSkeleton(w);
+      const llmMap = new Map();
+
+      for (const item of llmFormList) {
+        const cw = (typeof item === "string" ? item : item?.word || "").trim().toLowerCase();
+        if (cw && cw !== w) {
+          llmMap.set(cw, typeof item === "string" ? "词根/形近" : (item.reason || "词根/形近"));
+        }
+      }
+
+      const pool = new Set([
+        ...Object.keys(typeof DICT === "object" ? DICT : {}),
+        ...ZH_MAP.keys(),
+        ...llmMap.keys(),
+        ...soundCandidates.map(x => x.toLowerCase())
+      ]);
+
+      const scored = [];
+      for (const cand of pool) {
+        if (!cand || cand === w || !/^[a-z-]+$/.test(cand)) continue;
+
+        const dist = typeof getEditDistance === "function"
+          ? getEditDistance(w, cand)
+          : (typeof levenshtein === "function" ? levenshtein(w, cand) : Math.abs(w.length - cand.length));
+        const maxLen = Math.max(w.length, cand.length);
+        const editSim = maxLen ? 1 - dist / maxLen : 0;
+
+        const samePrefix = (w.length >= 2 && w.slice(0, 2) === cand.slice(0, 2)) ||
+          (w.length >= 3 && w.slice(0, 3) === cand.slice(0, 3));
+        const sameSuffix = w.length >= 3 && cand.length >= 3 &&
+          (w.slice(-2) === cand.slice(-2) || w.slice(-3) === cand.slice(-3));
+        const skelMatch = wSkel.length >= 2 && phoneticSkeleton(cand) === wSkel;
+        const ngramScore = ngramOverlapScore(w, cand);
+        const isSound = soundCandidates.includes(cand);
+        const llmReason = llmMap.get(cand);
+
+        const score =
+          (llmReason ? 2.6 : 0) +
+          (skelMatch ? 1.8 : 0) +
+          (isSound ? 1.4 : 0) +
+          ngramScore * 2.2 +
+          (samePrefix ? 0.75 : 0) +
+          (sameSuffix ? 0.75 : 0) +
+          (dist <= 2 ? 1.2 : editSim);
+
+        const tags = [];
+        if (llmReason) tags.push(llmReason);
+        if (skelMatch || isSound) tags.push("读音相近");
+        if (ngramScore >= 0.3) tags.push("局部拼写");
+        if (samePrefix || sameSuffix) tags.push("首尾一致");
+        if (dist <= 2) tags.push(`距${dist}`);
+
+        if (tags.length > 0 && score >= 1.1) {
+          scored.push({ word: cand, score, tag: [...new Set(tags)].slice(0, 2).join("·") });
+        }
+      }
+
+      return scored.sort((a, b) => b.score - a.score).slice(0, 12);
+    }
+
+    function createChipWithMeaning(word, tagText) {
+      const chip = createChip(word, tagText);
+      const zhEl = document.createElement("span");
+      zhEl.className = "chip-zh";
+      zhEl.textContent = getWordZh(word);
+      chip.appendChild(zhEl);
+      return chip;
+    }
+
     async function lookupWord(rawWord, pushToChain = true) {
       const word = rawWord.trim().toLowerCase();
       if (!word) return;
@@ -615,43 +739,28 @@
         }
       }
       renderBreadcrumbs();
-
-      // 形近词仍走本地编辑距离，秒出
-      const formWords = getFormSimilarWords(word);
-      const formList = document.getElementById("formList");
-      formList.innerHTML = "";
-      document.getElementById("formCount").textContent = formWords.length;
-      if (formWords.length === 0) {
-        formList.innerHTML = `<div class="empty">当前词库中暂无编辑距离 ≤ 2 的形近词</div>`;
-      } else {
-        formWords.forEach(item => {
-          const label = getDiffLabel(word, item.word, item.dist);
-          formList.appendChild(createChip(item.word, label));
-        });
-      }
-
       setLoadingState(word);
 
-      const [llmData, dmSyns] = await Promise.all([
+      const [llmData, dmSyns, soundList] = await Promise.all([
         fetchWorkerAssociation(word),
-        fetchDatamuseSynonyms(word)
+        fetchDatamuseSynonyms(word),
+        fetchSoundsLike(word)
       ]);
 
-      // 如果期间用户又点了别的词，丢弃旧请求结果
       if (seq !== requestSeq) return;
 
       if (llmData) {
-        if (llmData.meaning) DICT[word] = llmData.meaning;
-        mergeZhMeanings(llmData.theme);
-        mergeZhMeanings(llmData.synonyms);
+        if (llmData.meaning) setWordZh(word, llmData.meaning);
+        mergeZhItems(llmData.theme);
+        mergeZhItems(llmData.synonyms);
+        mergeZhItems(llmData.form_similar);
       }
 
-      document.getElementById("focusMeaning").textContent =
-        DICT[word] || "（暂未获取到释义，仍可继续链式联想）";
+      document.getElementById("focusMeaning").textContent = getWordZh(word);
 
-      // ① 主题链式词：优先 LLM，兜底本地 THEME_MAP
+      // ① 主题链式词
       const themeItems = (llmData?.theme?.length)
-        ? llmData.theme.map(x => x.word.toLowerCase())
+        ? llmData.theme.map(x => (typeof x === "string" ? x : x.word || "").toLowerCase()).filter(Boolean)
         : (THEME_MAP[word] || []);
       const themeList = document.getElementById("themeList");
       themeList.innerHTML = "";
@@ -659,27 +768,37 @@
       if (themeItems.length === 0) {
         themeList.innerHTML = `<div class="empty">暂未获取到「${word}」的主题词</div>`;
       } else {
-        themeItems.forEach(w => themeList.appendChild(createChip(w, llmData?.cached ? "缓存" : "主题")));
+        themeItems.forEach(w => themeList.appendChild(createChipWithMeaning(w, llmData?.cached ? "缓存" : "主题")));
       }
 
-      // ② 近义词：合并 LLM + Datamuse + 本地 SYN_MAP 去重
+      // ② 近义词
       const synCandidates = [
-        ...(llmData?.synonyms || []).map(x => x.word.toLowerCase()),
-        ...dmSyns.map(x => x.word.toLowerCase()),
+        ...(llmData?.synonyms || []).map(x => (typeof x === "string" ? x : x.word || "").toLowerCase()),
+        ...dmSyns,
         ...(SYN_MAP[word] || [])
       ];
-      const synItems = [...new Set(synCandidates)].filter(w => w !== word).slice(0, 8);
+      const synItems = [...new Set(synCandidates)].filter(w => w && w !== word).slice(0, 8);
       const synList = document.getElementById("synList");
       synList.innerHTML = "";
       document.getElementById("synCount").textContent = synItems.length;
       if (synItems.length === 0) {
         synList.innerHTML = `<div class="empty">暂未获取到「${word}」的近义词</div>`;
       } else {
-        synItems.forEach(w => synList.appendChild(createChip(w, "近义")));
+        synItems.forEach(w => synList.appendChild(createChipWithMeaning(w, "近义")));
+      }
+
+      // ③ 形近词（多维：LLM 词根/易混 + 读音相近 + 局部拼写 + 首尾一致 + 编辑距离）
+      const formWords = rankFormSimilarCandidates(word, soundList, llmData?.form_similar || []);
+      const formList = document.getElementById("formList");
+      formList.innerHTML = "";
+      document.getElementById("formCount").textContent = formWords.length;
+      if (formWords.length === 0) {
+        formList.innerHTML = `<div class="empty">暂未匹配到「${word}」的形近/同音词</div>`;
+      } else {
+        formWords.forEach(item => formList.appendChild(createChipWithMeaning(item.word, item.tag)));
       }
     }
 
-    // 绑定事件
     document.getElementById("searchForm").addEventListener("submit", e => {
       e.preventDefault();
       void lookupWord(document.getElementById("wordInput").value, true);
@@ -689,9 +808,9 @@
       btn.addEventListener("click", () => void lookupWord(btn.dataset.word, true));
     });
 
-    // 初始化默认展示 sun
     void lookupWord("sun", true);
   </script>
 </body>
 </html>
+
 
