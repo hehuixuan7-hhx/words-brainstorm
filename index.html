@@ -552,10 +552,60 @@
       return div;
     }
 
-    function lookupWord(rawWord, pushToChain = true) {
+       const WORKER_API_BASE = "https://late-dust-0d77.hehuixuan3.workers.dev";
+    const MEMORY_CACHE = new Map();
+    let requestSeq = 0;
+
+    function mergeZhMeanings(items = []) {
+      for (const item of items) {
+        const w = (item.word || "").trim().toLowerCase();
+        if (w && item.zh && !DICT[w]) {
+          DICT[w] = item.zh;
+        }
+      }
+    }
+
+    function setLoadingState(word) {
+      document.getElementById("focusWord").textContent = word;
+      document.getElementById("focusMeaning").textContent = "正在联想中...";
+      document.getElementById("themeList").innerHTML = `<div class="empty">LLM 生成主题链式词中...</div>`;
+      document.getElementById("synList").innerHTML = `<div class="empty">查询近义词中...</div>`;
+    }
+
+    async function fetchDatamuseSynonyms(word) {
+      try {
+        const res = await fetch(`https://api.datamuse.com/words?rel_syn=${encodeURIComponent(word)}&max=8`);
+        if (!res.ok) return [];
+        const list = await res.json();
+        return list.map(item => ({
+          word: item.word.toLowerCase(),
+          zh: DICT[item.word.toLowerCase()] || "近义词"
+        }));
+      } catch {
+        return [];
+      }
+    }
+
+    async function fetchWorkerAssociation(word) {
+      if (MEMORY_CACHE.has(word)) return MEMORY_CACHE.get(word);
+
+      try {
+        const res = await fetch(`${WORKER_API_BASE}/?word=${encodeURIComponent(word)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        MEMORY_CACHE.set(word, data);
+        return data;
+      } catch (err) {
+        console.warn("Worker 请求失败，回退本地词库：", err);
+        return null;
+      }
+    }
+
+    async function lookupWord(rawWord, pushToChain = true) {
       const word = rawWord.trim().toLowerCase();
       if (!word) return;
 
+      const seq = ++requestSeq;
       document.getElementById("wordInput").value = word;
 
       if (pushToChain) {
@@ -566,33 +616,7 @@
       }
       renderBreadcrumbs();
 
-      // 更新焦点词
-      document.getElementById("focusWord").textContent = word;
-      document.getElementById("focusMeaning").textContent = DICT[word] || "（未内置该词释义，仍为你计算形近词）";
-
-      // 1. 渲染主题链式词
-      const themeWords = THEME_MAP[word] || [];
-      const themeList = document.getElementById("themeList");
-      themeList.innerHTML = "";
-      document.getElementById("themeCount").textContent = themeWords.length;
-      if (themeWords.length === 0) {
-        themeList.innerHTML = `<div class="empty">演示词库暂未收录「${word}」的主题词<br>试试点击 sun / sushi / bread</div>`;
-      } else {
-        themeWords.forEach(w => themeList.appendChild(createChip(w, "主题")));
-      }
-
-      // 2. 渲染近义词
-      const synWords = SYN_MAP[word] || [];
-      const synList = document.getElementById("synList");
-      synList.innerHTML = "";
-      document.getElementById("synCount").textContent = synWords.length;
-      if (synWords.length === 0) {
-        synList.innerHTML = `<div class="empty">演示词库暂未收录「${word}」的近义词<br>试试点击 fast / form / happy</div>`;
-      } else {
-        synWords.forEach(w => synList.appendChild(createChip(w, "近义")));
-      }
-
-      // 3. 渲染形近词（实时编辑距离计算）
+      // 形近词仍走本地编辑距离，秒出
       const formWords = getFormSimilarWords(word);
       const formList = document.getElementById("formList");
       formList.innerHTML = "";
@@ -605,20 +629,69 @@
           formList.appendChild(createChip(item.word, label));
         });
       }
+
+      setLoadingState(word);
+
+      const [llmData, dmSyns] = await Promise.all([
+        fetchWorkerAssociation(word),
+        fetchDatamuseSynonyms(word)
+      ]);
+
+      // 如果期间用户又点了别的词，丢弃旧请求结果
+      if (seq !== requestSeq) return;
+
+      if (llmData) {
+        if (llmData.meaning) DICT[word] = llmData.meaning;
+        mergeZhMeanings(llmData.theme);
+        mergeZhMeanings(llmData.synonyms);
+      }
+
+      document.getElementById("focusMeaning").textContent =
+        DICT[word] || "（暂未获取到释义，仍可继续链式联想）";
+
+      // ① 主题链式词：优先 LLM，兜底本地 THEME_MAP
+      const themeItems = (llmData?.theme?.length)
+        ? llmData.theme.map(x => x.word.toLowerCase())
+        : (THEME_MAP[word] || []);
+      const themeList = document.getElementById("themeList");
+      themeList.innerHTML = "";
+      document.getElementById("themeCount").textContent = themeItems.length;
+      if (themeItems.length === 0) {
+        themeList.innerHTML = `<div class="empty">暂未获取到「${word}」的主题词</div>`;
+      } else {
+        themeItems.forEach(w => themeList.appendChild(createChip(w, llmData?.cached ? "缓存" : "主题")));
+      }
+
+      // ② 近义词：合并 LLM + Datamuse + 本地 SYN_MAP 去重
+      const synCandidates = [
+        ...(llmData?.synonyms || []).map(x => x.word.toLowerCase()),
+        ...dmSyns.map(x => x.word.toLowerCase()),
+        ...(SYN_MAP[word] || [])
+      ];
+      const synItems = [...new Set(synCandidates)].filter(w => w !== word).slice(0, 8);
+      const synList = document.getElementById("synList");
+      synList.innerHTML = "";
+      document.getElementById("synCount").textContent = synItems.length;
+      if (synItems.length === 0) {
+        synList.innerHTML = `<div class="empty">暂未获取到「${word}」的近义词</div>`;
+      } else {
+        synItems.forEach(w => synList.appendChild(createChip(w, "近义")));
+      }
     }
 
     // 绑定事件
     document.getElementById("searchForm").addEventListener("submit", e => {
       e.preventDefault();
-      lookupWord(document.getElementById("wordInput").value, true);
+      void lookupWord(document.getElementById("wordInput").value, true);
     });
 
     document.querySelectorAll(".quick-btn").forEach(btn => {
-      btn.addEventListener("click", () => lookupWord(btn.dataset.word, true));
+      btn.addEventListener("click", () => void lookupWord(btn.dataset.word, true));
     });
 
     // 初始化默认展示 sun
-    lookupWord("sun", true);
+    void lookupWord("sun", true);
   </script>
 </body>
 </html>
+
